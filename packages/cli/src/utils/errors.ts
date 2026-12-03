@@ -8,18 +8,20 @@ import type { Config } from '@google/gemini-cli-core';
 import {
   OutputFormat,
   JsonFormatter,
+  StreamJsonFormatter,
+  JsonStreamEventType,
+  uiTelemetryService,
   parseAndFormatApiError,
   FatalTurnLimitedError,
-  FatalToolExecutionError,
   FatalCancellationError,
+  FatalToolExecutionError,
+  isFatalToolError,
+  debugLogger,
+  coreEvents,
+  getErrorType,
+  getErrorMessage,
 } from '@google/gemini-cli-core';
-
-export function getErrorMessage(error: unknown): string {
-  if (error instanceof Error) {
-    return error.message;
-  }
-  return String(error);
-}
+import { runSyncCleanup } from './cleanup.js';
 
 interface ErrorWithCode extends Error {
   exitCode?: number;
@@ -31,6 +33,7 @@ interface ErrorWithCode extends Error {
  * Extracts the appropriate error code from an error object.
  */
 function extractErrorCode(error: unknown): string | number {
+  // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
   const errorWithCode = error as ErrorWithCode;
 
   // Prioritize exitCode for FatalError types, fall back to other codes
@@ -57,6 +60,7 @@ function getNumericExitCode(errorCode: string | number): number {
 /**
  * Handles errors consistently for both JSON and text output formats.
  * In JSON mode, outputs formatted JSON error and exits.
+ * In streaming JSON mode, emits a result event with error status.
  * In text mode, outputs error message and re-throws.
  */
 export function handleError(
@@ -69,71 +73,135 @@ export function handleError(
     config.getContentGeneratorConfig()?.authType,
   );
 
-  if (config.getOutputFormat() === OutputFormat.JSON) {
+  if (config.getOutputFormat() === OutputFormat.STREAM_JSON) {
+    const streamFormatter = new StreamJsonFormatter();
+    const errorCode = customErrorCode ?? extractErrorCode(error);
+    const metrics = uiTelemetryService.getMetrics();
+
+    streamFormatter.emitEvent({
+      type: JsonStreamEventType.RESULT,
+      timestamp: new Date().toISOString(),
+      status: 'error',
+      error: {
+        type: getErrorType(error),
+        message: errorMessage,
+      },
+      stats: streamFormatter.convertToStreamStats(metrics, 0),
+    });
+
+    runSyncCleanup();
+    process.exit(getNumericExitCode(errorCode));
+  } else if (config.getOutputFormat() === OutputFormat.JSON) {
     const formatter = new JsonFormatter();
     const errorCode = customErrorCode ?? extractErrorCode(error);
 
     const formattedError = formatter.formatError(
       error instanceof Error ? error : new Error(getErrorMessage(error)),
       errorCode,
+      config.getSessionId(),
     );
 
-    console.error(formattedError);
+    coreEvents.emitFeedback('error', formattedError);
+    runSyncCleanup();
     process.exit(getNumericExitCode(errorCode));
   } else {
-    console.error(errorMessage);
     throw error;
   }
 }
 
 /**
  * Handles tool execution errors specifically.
- * In JSON mode, outputs formatted JSON error and exits.
- * In text mode, outputs error message to stderr only.
+ *
+ * Fatal errors (e.g., NO_SPACE_LEFT) cause the CLI to exit immediately,
+ * as they indicate unrecoverable system state.
+ *
+ * Non-fatal errors (e.g., INVALID_TOOL_PARAMS, FILE_NOT_FOUND, PATH_NOT_IN_WORKSPACE)
+ * are logged to stderr and the error response is sent back to the model,
+ * allowing it to self-correct.
  */
 export function handleToolError(
   toolName: string,
   toolError: Error,
   config: Config,
-  errorCode?: string | number,
+  errorType?: string,
   resultDisplay?: string,
 ): void {
   const errorMessage = `Error executing tool ${toolName}: ${resultDisplay || toolError.message}`;
-  const toolExecutionError = new FatalToolExecutionError(errorMessage);
 
-  if (config.getOutputFormat() === OutputFormat.JSON) {
-    const formatter = new JsonFormatter();
-    const formattedError = formatter.formatError(
-      toolExecutionError,
-      errorCode ?? toolExecutionError.exitCode,
-    );
+  const isFatal = isFatalToolError(errorType);
 
-    console.error(formattedError);
-    process.exit(
-      typeof errorCode === 'number' ? errorCode : toolExecutionError.exitCode,
-    );
-  } else {
-    console.error(errorMessage);
+  if (isFatal) {
+    const toolExecutionError = new FatalToolExecutionError(errorMessage);
+    if (config.getOutputFormat() === OutputFormat.STREAM_JSON) {
+      const streamFormatter = new StreamJsonFormatter();
+      const metrics = uiTelemetryService.getMetrics();
+      streamFormatter.emitEvent({
+        type: JsonStreamEventType.RESULT,
+        timestamp: new Date().toISOString(),
+        status: 'error',
+        error: {
+          type: errorType ?? 'FatalToolExecutionError',
+          message: toolExecutionError.message,
+        },
+        stats: streamFormatter.convertToStreamStats(metrics, 0),
+      });
+    } else if (config.getOutputFormat() === OutputFormat.JSON) {
+      const formatter = new JsonFormatter();
+      const formattedError = formatter.formatError(
+        toolExecutionError,
+        errorType ?? toolExecutionError.exitCode,
+        config.getSessionId(),
+      );
+      coreEvents.emitFeedback('error', formattedError);
+    } else {
+      coreEvents.emitFeedback('error', errorMessage);
+    }
+    runSyncCleanup();
+    process.exit(toolExecutionError.exitCode);
   }
+
+  // Non-fatal: log and continue
+  debugLogger.warn(errorMessage);
 }
 
 /**
  * Handles cancellation/abort signals consistently.
  */
-export function handleCancellationError(config: Config): never {
-  const cancellationError = new FatalCancellationError('Operation cancelled.');
+export function handleCancellationError(config: Config, exitCode = 130): never {
+  const cancellationError = new FatalCancellationError(
+    'Operation cancelled.',
+    exitCode,
+  );
 
-  if (config.getOutputFormat() === OutputFormat.JSON) {
+  if (config.getOutputFormat() === OutputFormat.STREAM_JSON) {
+    const streamFormatter = new StreamJsonFormatter();
+    const metrics = uiTelemetryService.getMetrics();
+    streamFormatter.emitEvent({
+      type: JsonStreamEventType.RESULT,
+      timestamp: new Date().toISOString(),
+      status: 'error',
+      error: {
+        type: getErrorType(cancellationError),
+        message: cancellationError.message,
+      },
+      stats: streamFormatter.convertToStreamStats(metrics, 0),
+    });
+    runSyncCleanup();
+    process.exit(cancellationError.exitCode);
+  } else if (config.getOutputFormat() === OutputFormat.JSON) {
     const formatter = new JsonFormatter();
     const formattedError = formatter.formatError(
       cancellationError,
       cancellationError.exitCode,
+      config.getSessionId(),
     );
 
-    console.error(formattedError);
+    coreEvents.emitFeedback('error', formattedError);
+    runSyncCleanup();
     process.exit(cancellationError.exitCode);
   } else {
-    console.error(cancellationError.message);
+    coreEvents.emitFeedback('error', cancellationError.message);
+    runSyncCleanup();
     process.exit(cancellationError.exitCode);
   }
 }
@@ -146,17 +214,50 @@ export function handleMaxTurnsExceededError(config: Config): never {
     'Reached max session turns for this session. Increase the number of turns by specifying maxSessionTurns in settings.json.',
   );
 
-  if (config.getOutputFormat() === OutputFormat.JSON) {
+  if (config.getOutputFormat() === OutputFormat.STREAM_JSON) {
+    const streamFormatter = new StreamJsonFormatter();
+    const metrics = uiTelemetryService.getMetrics();
+    streamFormatter.emitEvent({
+      type: JsonStreamEventType.RESULT,
+      timestamp: new Date().toISOString(),
+      status: 'error',
+      error: {
+        type: getErrorType(maxTurnsError),
+        message: maxTurnsError.message,
+      },
+      stats: streamFormatter.convertToStreamStats(metrics, 0),
+    });
+    runSyncCleanup();
+    process.exit(maxTurnsError.exitCode);
+  } else if (config.getOutputFormat() === OutputFormat.JSON) {
     const formatter = new JsonFormatter();
     const formattedError = formatter.formatError(
       maxTurnsError,
       maxTurnsError.exitCode,
+      config.getSessionId(),
     );
 
-    console.error(formattedError);
+    coreEvents.emitFeedback('error', formattedError);
+    runSyncCleanup();
     process.exit(maxTurnsError.exitCode);
   } else {
-    console.error(maxTurnsError.message);
+    coreEvents.emitFeedback('error', maxTurnsError.message);
+    runSyncCleanup();
     process.exit(maxTurnsError.exitCode);
   }
+}
+
+/**
+ * Type guard to check if an error is a FatalCancellationError.
+ */
+export function isFatalCancellationError(
+  error: unknown,
+): error is FatalCancellationError {
+  return (
+    error instanceof FatalCancellationError ||
+    (typeof error === 'object' &&
+      error !== null &&
+      'name' in error &&
+      error.name === 'FatalCancellationError')
+  );
 }

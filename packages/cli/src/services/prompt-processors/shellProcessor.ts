@@ -5,12 +5,11 @@
  */
 
 import {
-  ApprovalMode,
-  checkCommandPermissions,
   escapeShellArg,
   getShellConfiguration,
   ShellExecutionService,
   flatMapTextParts,
+  PolicyDecision,
 } from '@google/gemini-cli-core';
 
 import type { CommandContext } from '../../ui/commands/types.js';
@@ -71,17 +70,21 @@ export class ShellProcessor implements IPromptProcessor {
 
     if (!prompt.includes(SHELL_INJECTION_TRIGGER)) {
       return [
-        { text: prompt.replaceAll(SHORTHAND_ARGS_PLACEHOLDER, userArgsRaw) },
+        {
+          text: prompt.replaceAll(
+            SHORTHAND_ARGS_PLACEHOLDER,
+            () => userArgsRaw,
+          ),
+        },
       ];
     }
 
-    const config = context.services.config;
+    const config = context.services.agentContext?.config;
     if (!config) {
       throw new Error(
         `Security configuration not loaded. Cannot verify shell command permissions for '${this.commandName}'. Aborting.`,
       );
     }
-    const { sessionShellAllowlist } = context.session;
 
     const injections = extractInjections(
       prompt,
@@ -92,7 +95,12 @@ export class ShellProcessor implements IPromptProcessor {
     // If extractInjections found no closed blocks (and didn't throw), treat as raw.
     if (injections.length === 0) {
       return [
-        { text: prompt.replaceAll(SHORTHAND_ARGS_PLACEHOLDER, userArgsRaw) },
+        {
+          text: prompt.replaceAll(
+            SHORTHAND_ARGS_PLACEHOLDER,
+            () => userArgsRaw,
+          ),
+        },
       ];
     }
 
@@ -109,7 +117,7 @@ export class ShellProcessor implements IPromptProcessor {
 
         const resolvedCommand = command.replaceAll(
           SHORTHAND_ARGS_PLACEHOLDER,
-          userArgsEscaped,
+          () => userArgsEscaped,
         );
         return { ...injection, resolvedCommand };
       },
@@ -121,21 +129,25 @@ export class ShellProcessor implements IPromptProcessor {
 
       if (!command) continue;
 
+      if (context.session.sessionShellAllowlist?.has(command)) {
+        continue;
+      }
+
       // Security check on the final, escaped command string.
-      const { allAllowed, disallowedCommands, blockReason, isHardDenial } =
-        checkCommandPermissions(command, config, sessionShellAllowlist);
+      const { decision } = await config.getPolicyEngine().check(
+        {
+          name: 'run_shell_command',
+          args: { command },
+        },
+        undefined,
+      );
 
-      if (!allAllowed) {
-        if (isHardDenial) {
-          throw new Error(
-            `${this.commandName} cannot be run. Blocked command: "${command}". Reason: ${blockReason || 'Blocked by configuration.'}`,
-          );
-        }
-
-        // If not a hard denial, respect YOLO mode and auto-approve.
-        if (config.getApprovalMode() !== ApprovalMode.YOLO) {
-          disallowedCommands.forEach((uc) => commandsToConfirm.add(uc));
-        }
+      if (decision === PolicyDecision.DENY) {
+        throw new Error(
+          `${this.commandName} cannot be run. Blocked command: "${command}". Reason: Blocked by policy.`,
+        );
+      } else if (decision === PolicyDecision.ASK_USER) {
+        commandsToConfirm.add(command);
       }
     }
 
@@ -155,7 +167,7 @@ export class ShellProcessor implements IPromptProcessor {
       const segment = prompt.substring(lastIndex, injection.startIndex);
       processedPrompt += segment.replaceAll(
         SHORTHAND_ARGS_PLACEHOLDER,
-        userArgsRaw,
+        () => userArgsRaw,
       );
 
       // Execute the resolved command (which already has ESCAPED input).
@@ -171,7 +183,7 @@ export class ShellProcessor implements IPromptProcessor {
           config.getTargetDir(),
           () => {},
           new AbortController().signal,
-          config.getShouldUseNodePtyShell(),
+          config.getEnableInteractiveShell(),
           shellExecutionConfig,
         );
 
@@ -207,7 +219,7 @@ export class ShellProcessor implements IPromptProcessor {
     const finalSegment = prompt.substring(lastIndex);
     processedPrompt += finalSegment.replaceAll(
       SHORTHAND_ARGS_PLACEHOLDER,
-      userArgsRaw,
+      () => userArgsRaw,
     );
 
     return [{ text: processedPrompt }];

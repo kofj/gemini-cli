@@ -4,15 +4,28 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import type { MessageBus } from '../confirmation-bus/message-bus.js';
+import { WEB_SEARCH_TOOL_NAME, WEB_SEARCH_DISPLAY_NAME } from './tool-names.js';
 import type { GroundingMetadata } from '@google/genai';
-import type { ToolInvocation, ToolResult } from './tools.js';
-import { BaseDeclarativeTool, BaseToolInvocation, Kind } from './tools.js';
+import {
+  BaseDeclarativeTool,
+  BaseToolInvocation,
+  Kind,
+  type ToolInvocation,
+  type ToolResult,
+  type ExecuteOptions,
+} from './tools.js';
 import { ToolErrorType } from './tool-error.js';
 
-import { getErrorMessage } from '../utils/errors.js';
-import { type Config } from '../config/config.js';
+import { getErrorMessage, isAbortError } from '../utils/errors.js';
+import { abortable } from '../utils/abortable.js';
 import { getResponseText } from '../utils/partUtils.js';
-import { DEFAULT_GEMINI_FLASH_MODEL } from '../config/models.js';
+import { debugLogger } from '../utils/debugLogger.js';
+import { WEB_SEARCH_DEFINITION } from './definitions/coreTools.js';
+import { resolveToolDeclaration } from './definitions/resolver.js';
+import { LlmRole } from '../telemetry/llmRole.js';
+import type { AgentLoopContext } from '../config/agent-loop-context.js';
+import { wrapUntrusted } from '../utils/textUtils.js';
 
 interface GroundingChunkWeb {
   uri?: string;
@@ -35,6 +48,13 @@ interface GroundingSupportItem {
   groundingChunkIndices?: number[];
   confidenceScores?: number[]; // Optional as per example
 }
+
+/**
+ * Upper bound for one web search, covering every retry of the underlying
+ * request. Without it, a request that stalls or keeps being retried leaves the
+ * agent waiting on this tool call until the user cancels it.
+ */
+const WEB_SEARCH_TIMEOUT_MS = 60_000;
 
 /**
  * Parameters for the WebSearchTool.
@@ -61,25 +81,53 @@ class WebSearchToolInvocation extends BaseToolInvocation<
   WebSearchToolResult
 > {
   constructor(
-    private readonly config: Config,
+    private readonly context: AgentLoopContext,
     params: WebSearchToolParams,
+    messageBus: MessageBus,
+    _toolName?: string,
+    _toolDisplayName?: string,
   ) {
-    super(params);
+    super(params, messageBus, _toolName, _toolDisplayName);
   }
 
   override getDescription(): string {
     return `Searching the web for: "${this.params.query}"`;
   }
 
-  async execute(signal: AbortSignal): Promise<WebSearchToolResult> {
-    const geminiClient = this.config.getGeminiClient();
+  async execute({
+    abortSignal: signal,
+  }: ExecuteOptions): Promise<WebSearchToolResult> {
+    if (signal.aborted) {
+      return {
+        llmContent: 'Web search was cancelled.',
+        returnDisplay: 'Search cancelled.',
+      };
+    }
+
+    const geminiClient = this.context.geminiClient;
+
+    // One deadline covers the whole search, retries included. A local
+    // AbortController avoids AbortSignal.any (Node >= 20.3) and lets us clear
+    // the timer on success without aborting the signal. `abortable` returns
+    // control at the deadline even if a lower layer ignores the signal.
+    const requestController = new AbortController();
+    let timedOut = false;
+    const onCallerAbort = () => requestController.abort();
+    signal.addEventListener('abort', onCallerAbort, { once: true });
+    const timeoutId = setTimeout(() => {
+      timedOut = true;
+      requestController.abort();
+    }, WEB_SEARCH_TIMEOUT_MS);
 
     try {
-      const response = await geminiClient.generateContent(
-        [{ role: 'user', parts: [{ text: this.params.query }] }],
-        { tools: [{ googleSearch: {} }] },
-        signal,
-        DEFAULT_GEMINI_FLASH_MODEL,
+      const response = await abortable(
+        geminiClient.generateContent(
+          { model: 'web-search' },
+          [{ role: 'user', parts: [{ text: this.params.query }] }],
+          requestController.signal,
+          LlmRole.UTILITY_TOOL,
+        ),
+        requestController.signal,
       );
 
       const responseText = getResponseText(response);
@@ -87,6 +135,7 @@ class WebSearchToolInvocation extends BaseToolInvocation<
       const sources = groundingMetadata?.groundingChunks as
         | GroundingChunkItem[]
         | undefined;
+      // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
       const groundingSupports = groundingMetadata?.groundingSupports as
         | GroundingSupportItem[]
         | undefined;
@@ -156,15 +205,36 @@ class WebSearchToolInvocation extends BaseToolInvocation<
       }
 
       return {
-        llmContent: `Web search results for "${this.params.query}":\n\n${modifiedResponseText}`,
+        llmContent: `Web search results for "${this.params.query}":\n\n${wrapUntrusted(modifiedResponseText)}`,
         returnDisplay: `Search results for "${this.params.query}" returned.`,
         sources,
       };
     } catch (error: unknown) {
+      if (isAbortError(error)) {
+        // If the user cancelled as well, report the cancellation instead.
+        if (timedOut && !signal.aborted) {
+          const timeoutMessage = `Web search for query "${
+            this.params.query
+          }" timed out after ${WEB_SEARCH_TIMEOUT_MS / 1000} seconds.`;
+          debugLogger.warn(timeoutMessage);
+          return {
+            llmContent: `Error: ${timeoutMessage}`,
+            returnDisplay: 'Web search timed out.',
+            error: {
+              message: timeoutMessage,
+              type: ToolErrorType.WEB_SEARCH_FAILED,
+            },
+          };
+        }
+        return {
+          llmContent: 'Web search was cancelled.',
+          returnDisplay: 'Search cancelled.',
+        };
+      }
       const errorMessage = `Error during web search for query "${
         this.params.query
       }": ${getErrorMessage(error)}`;
-      console.error(errorMessage, error);
+      debugLogger.warn(errorMessage, error);
       return {
         llmContent: `Error: ${errorMessage}`,
         returnDisplay: `Error performing web search.`,
@@ -173,6 +243,9 @@ class WebSearchToolInvocation extends BaseToolInvocation<
           type: ToolErrorType.WEB_SEARCH_FAILED,
         },
       };
+    } finally {
+      clearTimeout(timeoutId);
+      signal.removeEventListener('abort', onCallerAbort);
     }
   }
 }
@@ -184,24 +257,21 @@ export class WebSearchTool extends BaseDeclarativeTool<
   WebSearchToolParams,
   WebSearchToolResult
 > {
-  static readonly Name: string = 'google_web_search';
+  static readonly Name = WEB_SEARCH_TOOL_NAME;
 
-  constructor(private readonly config: Config) {
+  constructor(
+    private readonly context: AgentLoopContext,
+    messageBus: MessageBus,
+  ) {
     super(
       WebSearchTool.Name,
-      'GoogleSearch',
-      'Performs a web search using Google Search (via the Gemini API) and returns the results. This tool is useful for finding information on the internet based on a query.',
+      WEB_SEARCH_DISPLAY_NAME,
+      WEB_SEARCH_DEFINITION.base.description!,
       Kind.Search,
-      {
-        type: 'object',
-        properties: {
-          query: {
-            type: 'string',
-            description: 'The search query to find information on the web.',
-          },
-        },
-        required: ['query'],
-      },
+      WEB_SEARCH_DEFINITION.base.parametersJsonSchema,
+      messageBus,
+      true, // isOutputMarkdown
+      false, // canUpdateOutput
     );
   }
 
@@ -221,7 +291,20 @@ export class WebSearchTool extends BaseDeclarativeTool<
 
   protected createInvocation(
     params: WebSearchToolParams,
+    messageBus: MessageBus,
+    _toolName?: string,
+    _toolDisplayName?: string,
   ): ToolInvocation<WebSearchToolParams, WebSearchToolResult> {
-    return new WebSearchToolInvocation(this.config, params);
+    return new WebSearchToolInvocation(
+      this.context.config,
+      params,
+      messageBus ?? this.messageBus,
+      _toolName,
+      _toolDisplayName,
+    );
+  }
+
+  override getSchema(modelId?: string) {
+    return resolveToolDeclaration(WEB_SEARCH_DEFINITION, modelId);
   }
 }
